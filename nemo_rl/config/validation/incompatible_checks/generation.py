@@ -33,7 +33,6 @@ from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.trtllm.config import (
     requires_kv_cache_manager_v1,
     resolve_role_overrides,
-    resolve_trtllm_logprobs_mode,
     role_engine_config,
 )
 from nemo_rl.models.generation.trtllm.quantization.fp8 import build_quant_config
@@ -72,6 +71,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_engine = uses_async_rollouts(config, generation)
     expose_http_server = enable_nemo_gym or vllm.get("expose_http_server")
     api_server_count = vllm.get("http_api_server_count", 1)
+    hf_overrides = vllm_kwargs.get("hf_overrides")
     scheduling_policy = vllm_kwargs.get("scheduling_policy")
     aging_s = vllm.get("turn_priority_aging_s")
     budget_ms = vllm.get("output_loop_yield_budget_ms")
@@ -84,6 +84,18 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     pp_size = vllm.get("pipeline_parallel_size", 1)
     top_k = generation.get("top_k")
     top_p = generation.get("top_p")
+
+    # standalone fp32 lm head
+    if (
+        policy is None
+        and vllm.get("fp32_lm_head")
+        and isinstance(hf_overrides, dict)
+        and hf_overrides.get("head_dtype", "float32") != "float32"
+    ):
+        raise ValueError(
+            "generation.vllm_cfg.fp32_lm_head=true conflicts with hf_overrides.head_dtype="
+            f"{hf_overrides['head_dtype']!r}. Remove generation.vllm_kwargs.hf_overrides.head_dtype."
+        )
 
     # fp8 importance sampling
     if (
@@ -545,6 +557,7 @@ def _check_trtllm(config: BaseModel) -> None:
         raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
 
     # resolve config
+    logprobs_mode = generation["trtllm_cfg"].get("logprobs_mode")
     resolved = resolve_role_overrides(generation)
     async_engine = uses_async_rollouts(config, generation)
     colocated = generation.get("colocated")
@@ -556,6 +569,13 @@ def _check_trtllm(config: BaseModel) -> None:
         ]
     else:
         engines = [("trtllm_cfg", cast(dict[str, Any], resolved["trtllm_cfg"]))]
+
+    # logprobs mode
+    if logprobs_mode not in (None, "processed_logprobs", "raw_logprobs"):
+        raise ValueError(
+            f"Unsupported generation.trtllm_cfg.logprobs_mode={logprobs_mode!r}. "
+            "Use processed_logprobs or raw_logprobs."
+        )
 
     # async engine
     if not async_engine:
@@ -720,14 +740,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
 
-    # worker extensions
-    if backend != "vllm" and generation.get("worker_extension_cls_fqn") is not None:
-        raise ValueError(
-            "generation.worker_extension_cls_fqn is only supported by the vLLM backend, "
-            f"got backend={backend!r}. Use policy.worker_extension_cls_fqn to "
-            "extend the training worker instead."
-        )
-
     # unused dynamo config
     if generation.get("dynamo_cfg") is not None and not dynamo:
         raise ValueError(
@@ -763,14 +775,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # training replays filtering on the policy logits
-    if backend == "trtllm" or (
-        backend == "vllm" and filtered and entrypoint != EntryPoint.EVAL
-    ):
+    if entrypoint != EntryPoint.EVAL and filtered and backend in ("vllm", "trtllm"):
         if backend == "vllm":
             mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
         else:
-            mode = resolve_trtllm_logprobs_mode(cast("TrtllmConfig", generation))
-        if entrypoint != EntryPoint.EVAL and filtered and mode != "processed_logprobs":
+            mode = cast("TrtllmConfig", generation)["trtllm_cfg"].get("logprobs_mode")
+        if mode != "processed_logprobs":
             raise ValueError(
                 "generation.top_k/top_p filtering requires "
                 f"generation.{backend}_cfg.logprobs_mode=processed_logprobs, since the "
